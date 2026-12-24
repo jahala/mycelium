@@ -1,0 +1,43 @@
+name: Release
+
+# A version tag makes the release: the one file, and its checksum.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # creates the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # ratchet:actions/setup-node@v7.2.0
+        with:
+          node-version: '18'  # the oldest one CI holds
+
+      - run: node --test
+
+      # Alone in an empty folder, as somebody who downloads it has it.
+      - name: Use the file
+        run: |
+          mkdir "$RUNNER_TEMP/clean"
+          cp mycelium.mjs "$RUNNER_TEMP/clean/"
+          cd "$RUNNER_TEMP/clean"
+          node mycelium.mjs --version | tee version
+          grep -qwF "${GITHUB_REF_NAME#v}" version
+          echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"release","version":"0"}}}' \
+            | MYCELIUM_ID=release-check MYCELIUM_DIR="$PWD/mail" node mycelium.mjs > answer
+          grep -qF '"name":"mycelium-release-check"' answer
+
+      - name: Publish it with its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum mycelium.mjs > mycelium.mjs.sha256
+          gh release create "$GITHUB_REF_NAME" mycelium.mjs mycelium.mjs.sha256 --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

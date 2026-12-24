@@ -23,7 +23,7 @@ Tell your agent:
 Or do it manually:
 
 ```bash
-curl -O https://raw.githubusercontent.com/jahala/mycelium/main/mycelium.mjs
+curl -LO https://github.com/jahala/mycelium/releases/latest/download/mycelium.mjs
 ```
 
 Then add to your `.mcp.json`:
