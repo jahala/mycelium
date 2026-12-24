@@ -4,6 +4,7 @@
 //   node mycelium.mjs             MCP server (agent-side)
 //   node mycelium.mjs --relay     HTTP relay (cross-machine hop)
 //   node mycelium.mjs --version   print the version
+//   node mycelium.mjs --help      print the usage line
 //   node mycelium.mjs --watch ID  tail an agent's journal, one line per new message
 //
 // Agent mode env:
@@ -22,7 +23,7 @@
 //
 import {
   watch, mkdirSync, readdirSync, readFileSync, appendFileSync,
-  renameSync, unlinkSync, writeFileSync, existsSync, statSync, utimesSync,
+  renameSync, rmdirSync, unlinkSync, writeFileSync, existsSync, statSync, utimesSync,
 } from "fs";
 import { execFileSync } from "child_process";
 import { createInterface } from "readline";
@@ -31,7 +32,7 @@ import { fileURLToPath } from "url";
 import { setTimeout as sleep } from "timers/promises";
 import http from "http";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 const DIR = process.env.MYCELIUM_DIR ?? "/tmp/mycelium";
 // How to run this very file, for the commands the agent is told to start. A
 // bare "mycelium.mjs" only works from the directory it happens to sit in.
@@ -208,16 +209,31 @@ function writeServerFile(id, content) {
 }
 
 function runningServer(id) {
-  let pid;
   try {
     if (Date.now() - statSync(serverPath(id)).mtimeMs > STALE) return null;
-    pid = serverFile(id)?.pid;
-    if (!pid) return null; // released by a rename
+  } catch { return null; }
+  const pid = serverFile(id)?.pid; // null once released by a rename
+  return pidExists(pid) && isMyceliumServer(pid) ? pid : null;
+}
+
+function pidExists(pid) {
+  if (!pid) return false;
+  try {
     process.kill(pid, 0); // signal 0 delivers nothing; it only asks if pid exists
+    return true;
   } catch (e) {
-    if (e.code !== "EPERM") return null; // EPERM: it exists, but belongs to another user
+    return e.code === "EPERM"; // it exists, but belongs to another user
   }
-  return isMyceliumServer(pid) ? pid : null;
+}
+
+// Whether a borrowed id's session is over. The id carries its host's pid, so
+// once that host is gone nobody starts under it again. The grace covers a host
+// that reconnects. The file's age alone proves nothing: after the machine has
+// slept, a healthy server's file is old until its next heartbeat.
+function endedForGood(id) {
+  const file = serverFile(id);
+  if (!file?.borrowedFrom || pidExists(file.pid)) return false;
+  return Date.now() - statSync(serverPath(id)).mtimeMs > 2 * HEARTBEAT;
 }
 
 // A live pid is not proof either: once a server is gone, any process can be
@@ -256,9 +272,20 @@ function lastSeen(id) {
   catch { return null; }
 }
 
+// Whether anything between `id` and this agent is still open: mail of ours it
+// has not read or let in, or mail of its own waiting here.
+function owesMail(id, me) {
+  return unread(id).some((e) => e.from === me) || heldPending(id).some((e) => e.from === me) || waitingFrom(id, me) > 0;
+}
+
+// How many messages from `id` the agent `me` has not read or let in.
+function waitingFrom(id, me) {
+  return [...unread(me), ...heldPending(me)].filter((e) => e.from === id).length;
+}
+
 // What became of the messages `from` sent to `id`, read off id's journal and
 // cursor: the receiver already records all of it, so no receipt is sent.
-// Returns "" when `from` has sent nothing.
+// Ends with what `id` has waiting for `from`. Returns "" when there is neither.
 function readState(id, from) {
   const cursor = readCursor(id);
   const sent = readJournal(id).filter((e) => e.from === from);
@@ -273,6 +300,8 @@ function readState(id, from) {
   else if (n) parts.push(`has not read ${u} of your ${n} messages`);
   if (h) parts.push(`holds ${h === 1 ? "your message" : `${h} of your messages`} at the gate`);
   if (d) parts.push(`denied ${d === 1 ? "your message" : `${d} of your messages`}`);
+  const w = waitingFrom(id, from);
+  if (w) parts.push(`has ${plural(w, "message")} waiting for you`);
   return parts.join("; ");
 }
 
@@ -348,6 +377,7 @@ function startAgent() {
     clearInterval(heartbeat);
     clearInterval(sweep);
     tx.close();
+    if (displaced) removeIfUnused(ID);
   });
 
   function send(msg) {
@@ -383,7 +413,7 @@ function startAgent() {
           displaced ? displacedNotice() : "",
           `Incoming messages appear as <channel> tags with a "from" attribute.`,
           `Use mycelium_send to reach another peer. Use mycelium_agents to see who is reachable and whether they have read what you sent, so there is no need to ask a peer to acknowledge.`,
-          `Use mycelium_inbox to read what has arrived. A stranger is held at the gate. ${ASK}`,
+          `Use mycelium_inbox to read what has arrived. A peer you write to can answer you; anyone else is held at the gate until allowed. ${ASK}`,
           `If you are expected under a different id, take it with mycelium_rename.`,
           `Do not poll for messages. Run "${RUN} --watch ${ID}" with your harness's line-event tool (in Claude Code that is Monitor; a background Bash task only reports when it exits). It prints one line the moment anything lands; then call mycelium_inbox. If you pipe it, every later stage must flush per line.`,
           `To reach peers on other machines: run "${RUN} --relay" then expose it with "cloudflared tunnel --url http://localhost:4747" (free, no account needed).`,
@@ -412,7 +442,7 @@ function startAgent() {
   const TOOLS = [
     {
       name: "mycelium_send",
-      description: "Send a message to another peer",
+      description: "Send a message to another peer. They can answer you from then on, without a mycelium_allow",
       inputSchema: {
         type: "object",
         properties: {
@@ -424,8 +454,13 @@ function startAgent() {
     },
     {
       name: "mycelium_agents",
-      description: "List the peers you can reach, whether each is running, and whether they have read what you sent",
-      inputSchema: { type: "object", properties: {} },
+      description: "List the peers that are running or have mail open with you, and whether they have read what you sent",
+      inputSchema: {
+        type: "object",
+        properties: {
+          all: { type: "boolean", description: "Also list every peer that is not running, and old names" },
+        },
+      },
     },
     {
       name: "mycelium_allow",
@@ -478,10 +513,20 @@ function startAgent() {
       const asked = to;
       if (!RELAY) to = followMoves(to);
       const moved = to !== asked ? ` ${asked} is now ${to}.` : "";
-      const said = (t) => text(t + moved);
+      // Mail to yourself would knock at your own gate and wait there for you.
+      if (to === ID) return text(`"${asked}" is you${moved && `, now as "${ID}"`}. Nothing was sent. mycelium_agents lists the peers you can reach.`);
+      if (!RELAY && endedForGood(to)) {
+        const { borrowedFrom } = serverFile(to);
+        const other = borrowedFrom !== ID && runningServer(borrowedFrom) ? `; "${borrowedFrom}" is running` : "";
+        return text(`${to} has ended, and that id does not come back. The message was not sent. Find the agent's current id with mycelium_agents${other}.`);
+      }
       const status = await tx.send(to, message);
+      const handedOver = status !== "unknown-agent" && status !== "unreachable";
+      const reach = handedOver && !RELAY ? letAnswer(to) : "";
+      const said = (t) => text(t + moved + reach);
       if (status === "queued" && !runningServer(to)) {
-        return said(`Queued for ${to}. ${to}'s mycelium is not running. The message waits in the mailbox until ${to} starts.`);
+        const seen = lastSeen(to);
+        return said(`Queued for ${to}. ${to}'s mycelium is not running${seen ? `, last seen ${seen}` : ""}. The message waits in the mailbox until ${to} starts.`);
       }
       if (status === "unknown-agent") return said(`No mailbox for "${to}". The message was not sent. Check the id with mycelium_agents.`);
       if (status === "unreachable") {
@@ -495,8 +540,8 @@ function startAgent() {
       }
       return said(`Sent to ${to}.`);
     },
-    async mycelium_agents() {
-      const list = await tx.agents();
+    async mycelium_agents({ all = false } = {}) {
+      const list = await tx.agents(all);
       return text(list.join("\n") || "No peers reachable.");
     },
     async mycelium_allow({ agent }) {
@@ -512,14 +557,12 @@ function startAgent() {
       // before a restart, or by another process, is just as much ours to settle.
       const held = heldPending(ID).filter((e) => everyone || e.from === agent);
       if (everyone) {
-        for (const m of held) deliver(record(m.from, m.message, "delivered", m.seq));
+        letIn(held);
         const sent = held.length ? `${plural(held.length, "held message")} delivered. ` : "";
         return text(`Opened the gate to everyone, now and after a restart. ${sent}To close it again, remove the "*" line from ${allowPath(ID)}.`);
       }
       if (held.length) {
-        for (const m of held) {
-          deliver(record(m.from, m.message, "delivered", m.seq));
-        }
+        letIn(held);
         const what = held.length === 1 ? "Their message has" : `Their ${held.length} messages have`;
         return text(`Allowed ${agent}. ${what} been delivered.`);
       }
@@ -576,6 +619,27 @@ function startAgent() {
   };
 
   // --- trust gate -----------------------------------------------------------
+
+  // Delivered with the time each one arrived: stamped with the time it was let
+  // in, an old message reads as news.
+  function letIn(held) {
+    for (const m of held) {
+      deliver(appendEntry(ID, { ts: m.ts, from: m.from, message: m.message, status: "delivered", resolves: m.seq }));
+    }
+  }
+
+  // Writing to a peer is choosing the contact, so its answer needs no second
+  // yes. Local mail only: a relay cannot say whether the peer exists, and the
+  // name on a message that crossed one is whatever its sender typed.
+  function letAnswer(peer) {
+    if (trusts(peer)) return "";
+    appendFileSync(allowPath(ID), peer + "\n");
+    const held = heldPending(ID).filter((e) => e.from === peer);
+    letIn(held);
+    if (!held.length) return ` ${peer} can now reach you.`;
+    const what = held.length === 1 ? "the message they had waiting has" : `the ${held.length} messages they had waiting have`;
+    return ` ${peer} can now reach you, and ${what} been delivered.`;
+  }
 
   function onMessage(from, message) {
     if (trusts(from)) {
@@ -646,18 +710,31 @@ function startAgent() {
         if (!runningServer(to)) return "queued"; // nobody to wait for
         return settled(to, since, message);
       },
-      async agents() {
-        return readdirSync(DIR)
-          .filter((d) => d !== ID && existsSync(join(DIR, d, "inbox")))
-          .map((d) => {
-            // Its mail went along with it, so the new id is all there is to say.
-            const moved = movedTo(d);
-            if (moved && !runningServer(d)) return `${d} (now ${moved})`;
-            const seen = lastSeen(d);
-            const status = runningServer(d) ? "running" : seen ? `not running, last seen ${seen}` : "not running";
-            const state = readState(d, ID);
-            return `${d} (${status})${state ? `: ${state}` : ""}`;
-          });
+      // Mailboxes outlive their sessions, so one busy day leaves hundreds. The
+      // list an agent reads by default is who it can act on; the rest is a count.
+      async agents(all) {
+        const lines = [];
+        let hidden = 0;
+        for (const d of readdirSync(DIR)) {
+          if (d === ID || !existsSync(join(DIR, d, "inbox"))) continue;
+          const running = runningServer(d);
+          // Its mail went along with it, so the new id is all there is to say.
+          const moved = movedTo(d);
+          if (moved && !running) {
+            if (all) lines.push(`${d} (now ${moved})`);
+            continue;
+          }
+          if (!all && !running && !owesMail(d, ID)) { hidden++; continue; }
+          const seen = lastSeen(d);
+          const status = running ? "running" : seen ? `not running, last seen ${seen}` : "not running";
+          const state = readState(d, ID);
+          lines.push(`${d} (${status})${state ? `: ${state}` : ""}`);
+        }
+        if (hidden) {
+          const who = plural(hidden, lines.length ? "other" : "peer");
+          lines.push(`${who} ${hidden === 1 ? "is" : "are"} not running. Call mycelium_agents with "all" set to true to list ${hidden === 1 ? "it" : "them"}.`);
+        }
+        return lines;
       },
       listen(cb) {
         watcher = watch(inbox, (_, f) => {
@@ -810,6 +887,19 @@ function startAgent() {
     return { old, messages, knocks };
   }
 
+  // A borrowed id dies with its session. If nobody ever wrote to it or from it,
+  // as when a tool starts a server only to read its tool list, its mailbox goes
+  // too. rmdir refuses a folder with anything in it, so mail landing this
+  // instant is kept.
+  function removeIfUnused(id) {
+    if (existsSync(journalPath(id)) || existsSync(allowPath(id)) || existsSync(cursorPath(id))) return;
+    try {
+      if (existsSync(join(DIR, id, "inbox"))) rmdirSync(join(DIR, id, "inbox"));
+      unlinkSync(serverPath(id));
+      rmdirSync(join(DIR, id));
+    } catch {} // in use after all
+  }
+
   function holdId(announce = true) {
     // A borrowed id is given back as soon as our own is free. A holder that
     // lived for a moment, such as a health check, must not leave the session
@@ -837,7 +927,7 @@ function startAgent() {
       displaced = { from: taken, by: holder };
       notify(displacedNotice(), { status: "renamed" });
     }
-    writeServerFile(ID, { pid: process.pid });
+    writeServerFile(ID, { pid: process.pid, borrowedFrom: displaced?.from });
     if (!listening) {
       listening = true;
       if (announce) announceWaiting();
@@ -891,14 +981,24 @@ function startAgent() {
 // WATCH MODE
 // =============================================================================
 //
-// One line per message on stdout, forever. Point anything that reports each
+// One line per message on stdout, for as long as a server holds the id. When
+// none does, nothing can ring here, so it says that and exits 1: a watcher that
+// sits silent on a dead id looks just like one with no mail. Point anything that reports each
 // line as it comes at it (Claude Code's Monitor, `&`, systemd) and the agent
 // gets woken instead of polling.
 
 function startWatch(id) {
   const journal = journalPath(id);
-  mkdirSync(join(DIR, id), { recursive: true });
-  appendFileSync(journal, ""); // create it if the agent hasn't started yet
+  const end = (why) => process.stdout.write(`[mycelium] ${why}\n`, () => process.exit(1));
+  const movedLine = () => `${id} is now ${followMoves(id)}; restart the watcher as "${RUN} --watch ${followMoves(id)}"`;
+
+  // Checked before anything is written, so a mistyped id leaves no mailbox.
+  if (movedTo(id)) return end(movedLine());
+  const holder = serverFile(id)?.pid;
+  if (!pidExists(holder) || !isMyceliumServer(holder)) {
+    return end(`no running server holds ${id}, so nothing would ever ring. Find the id with mycelium_agents and watch that one.`);
+  }
+  appendFileSync(journal, ""); // create it if nothing has arrived yet
 
   // Position is counted in lines, never in seq. The journal is append-only, so
   // line N stays line N; a seq can repeat or arrive out of order, and keying on
@@ -949,8 +1049,19 @@ function startWatch(id) {
     process.stdout.write(`[mycelium] ${plural(n, "knock")} waiting at the gate from ${[...knocking.keys()].join(", ")}; mycelium_allow or mycelium_deny\n`);
   }
 
+  // A host that reconnects, or a cleared /tmp, leaves the id without a server
+  // for a moment, so the watch ends only after a run of checks finds none.
+  // Checks are counted, never clock time, which jumps when the machine sleeps.
+  let missed = 0;
   watch(journal, pump);
-  setInterval(pump, 1000); // safety net: fs.watch misses appends on some filesystems
+  const ticker = setInterval(() => {
+    pump(); // safety net: fs.watch misses appends on some filesystems
+    missed = pidExists(serverFile(id)?.pid) ? 0 : missed + 1;
+    const moved = movedTo(id);
+    if (!moved && missed < (2 * HEARTBEAT) / 1000) return;
+    clearInterval(ticker);
+    end(moved ? movedLine() : `no running server holds ${id} any more. Restart this watcher once mycelium is running again, under the id it gives you.`);
+  }, 1000);
   process.stderr.write(`mycelium watching ${id}\n`);
 }
 

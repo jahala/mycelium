@@ -3,11 +3,11 @@
 // Every test drives a real MCP server over stdio and a real mailbox on disk.
 // Nothing is mocked: if these pass, two agents can actually talk.
 
-import { test, afterEach } from "node:test";
+import { test, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,38 +16,9 @@ import { fileURLToPath } from "node:url";
 
 const MYCELIUM = join(dirname(fileURLToPath(import.meta.url)), "mycelium.mjs");
 
-// One mailbox root per run, left in place afterwards. It lives under the
-// system temp dir, which the OS clears.
+// One mailbox root per run, removed when the run ends.
 const DIR = mkdtempSync(join(tmpdir(), "mycelium-test-"));
-
-test("CLI help prints usage without opening a mailbox", () => {
-  const mailbox = join(DIR, "cli-help");
-  for (const flag of ["--help", "-h"]) {
-    const result = spawnSync(process.execPath, [MYCELIUM, flag], {
-      env: { ...process.env, MYCELIUM_DIR: mailbox },
-      encoding: "utf8",
-      timeout: 5000,
-    });
-    assert.equal(result.status, 0);
-    assert.match(result.stdout, /Usage:.*--watch/s);
-    assert.equal(result.stderr, "");
-    assert.equal(existsSync(mailbox), false);
-  }
-});
-
-test("invalid CLI arguments fail before creating a mailbox", () => {
-  const mailbox = join(DIR, "cli-invalid");
-  for (const args of [["--wach"], ["--watch"], ["--watch", "--help"], ["--relay", "--wach"]]) {
-    const result = spawnSync(process.execPath, [MYCELIUM, ...args], {
-      env: { ...process.env, MYCELIUM_DIR: mailbox, MYCELIUM_PORT: "0" },
-      encoding: "utf8",
-      timeout: 1000,
-    });
-    assert.equal(result.status, 1, args.join(" "));
-    assert.match(result.stderr, /Usage:/);
-    assert.equal(existsSync(mailbox), false);
-  }
-});
+after(() => rmSync(DIR, { recursive: true, force: true }));
 
 // --- harness -----------------------------------------------------------------
 
@@ -122,7 +93,11 @@ function watcher(id) {
   proc.stderr.setEncoding("utf-8");
   proc.stderr.on("data", (chunk) => { if (chunk.includes("mycelium watching")) attached = true; });
 
-  return { lines, ready: () => waitFor("the watcher to attach", () => attached) };
+  return {
+    lines,
+    ready: () => waitFor("the watcher to attach", () => attached),
+    exited: async () => { await waitFor("the watcher to end", () => proc.exitCode !== null, 20000); return proc.exitCode; },
+  };
 }
 
 function journal(id) {
@@ -144,6 +119,11 @@ function taken(id) {
 // are about what was said and by whom, so they compare without the stamp.
 function plain(inbox) {
   return inbox.replace(/^\[(\S+) \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ #\d+\]:/gm, "[$1]:");
+}
+
+// When an id's server last touched its file, the way a tool prints it.
+function seen(id) {
+  return statSync(join(DIR, id, "server.json")).mtime.toISOString().slice(0, 16).replace("T", " ") + "Z";
 }
 
 async function waitFor(what, predicate, timeout = 5000) {
@@ -266,7 +246,7 @@ test("the sender is told when a message is held at the trust gate", async () => 
 
   assert.equal(
     await pete.tool("mycelium_send", { to: "opal", message: "knock knock" }),
-    `Held at opal's trust gate. opal must allow "pete" before this is delivered.`,
+    `Held at opal's trust gate. opal must allow "pete" before this is delivered. opal can now reach you.`,
   );
 });
 
@@ -402,7 +382,7 @@ test("an allow written to the file takes effect without a restart", async () => 
   // A person, or a second mycelium with the same id, allows dot while cy runs.
   writeFileSync(join(DIR, "cy", "allow"), "dot\n");
 
-  assert.equal(await dot.tool("mycelium_send", { to: "cy", message: "hello" }), "Sent to cy.");
+  assert.equal(await dot.tool("mycelium_send", { to: "cy", message: "hello" }), "Sent to cy. cy can now reach you.");
 });
 
 test("mycelium_allow refuses an id that would write more than one peer", async () => {
@@ -469,6 +449,7 @@ test("--watch rings each arrival once when the journal repeats a seq", async () 
   writeFileSync(join(DIR, "oz", "journal.jsonl"), [entry(1, "a"), entry(2, "b"), entry(2, "b"), entry(3, "c"), entry(5, "e"), entry(4, "d")].join("\n") + "\n");
   writeFileSync(join(DIR, "oz", "cursor"), "5");
 
+  await agent("oz").ready();
   const eyes = watcher("oz");
   await eyes.ready();
 
@@ -521,7 +502,7 @@ test("mycelium_agents says which peers are running", async () => {
 
   await wyn.stop();
   assert.match(
-    await vera.tool("mycelium_agents"),
+    await vera.tool("mycelium_agents", { all: true }),
     /^wyn \(not running, last seen \d{4}-\d\d-\d\d \d\d:\d\dZ\)$/m,
   );
 });
@@ -534,7 +515,7 @@ test("the sender is told up front that the receiver is not running", async () =>
 
   assert.equal(
     await yan.tool("mycelium_send", { to: "zed", message: "are you there" }),
-    "Queued for zed. zed's mycelium is not running. The message waits in the mailbox until zed starts.",
+    `Queued for zed. zed's mycelium is not running, last seen ${seen("zed")}. The message waits in the mailbox until zed starts. zed can now reach you.`,
   );
 });
 
@@ -555,7 +536,7 @@ test("a second server on a held id takes an id of its own, and says so", async (
 
   await bea.tool("mycelium_send", { to: "xia", message: "for the first" });
   await waitFor("the first server to take it", () => first.notes.includes("for the first"));
-  assert.equal(await bea.tool("mycelium_send", { to: own, message: "for the second" }), `Sent to ${own}.`);
+  assert.equal(await bea.tool("mycelium_send", { to: own, message: "for the second" }), `Sent to ${own}. ${own} can now reach you.`);
   assert.equal(plain(await second.tool("mycelium_inbox")), "[bea]: for the second");
 
   const list = await bea.tool("mycelium_agents");
@@ -626,7 +607,7 @@ test("mycelium_rename takes the id a director expects, and the mail comes along"
 
   assert.match(await dou.tool("mycelium_rename", { id: "quad" }), /^You are now "quad" on mycelium, no longer "dou"\. 1 unread message and 1 knock came with you\./);
   assert.equal(plain(await dou.tool("mycelium_inbox")), "[kit]: before the rename\nHeld at the gate: zip (1 message). Ask the user before calling mycelium_allow or mycelium_deny.");
-  assert.equal(await dou.tool("mycelium_send", { to: "boss", message: "reporting in" }), "Sent to boss.");
+  assert.equal(await dou.tool("mycelium_send", { to: "boss", message: "reporting in" }), "Sent to boss. boss can now reach you.");
 
   // Whoever still writes to the old id reaches the new one, and is told.
   assert.equal(
@@ -634,11 +615,12 @@ test("mycelium_rename takes the id a director expects, and the mail comes along"
     "Sent to quad. dou is now quad.",
   );
   assert.equal(plain(await dou.tool("mycelium_inbox")), "[kit]: where did you go\nHeld at the gate: zip (1 message). Ask the user before calling mycelium_allow or mycelium_deny.");
-  assert.match(await kit.tool("mycelium_agents"), /^dou \(now quad\)$/m);
+  assert.match(await kit.tool("mycelium_agents", { all: true }), /^dou \(now quad\)$/m);
 
-  // Carrying the knock over must not ring anything out on the old journal.
-  await sleep(300);
-  assert.equal(eyes.lines.length, 2, `the rename rang: ${eyes.lines.slice(2).join(" | ")}`);
+  // Carrying the knock over must not ring anything out on the old journal. The
+  // watcher says where the agent went and ends, since nothing rings here again.
+  assert.equal(await eyes.exited(), 1);
+  assert.deepEqual(eyes.lines.slice(2), [`[mycelium] dou is now quad; restart the watcher as "node ${MYCELIUM} --watch quad"`]);
 });
 
 test("a server that loses its id mid-session moves to one of its own", async () => {
@@ -668,7 +650,7 @@ test("MYCELIUM_ALLOW=* lets anyone in", async () => {
   const gil = agent("gil");
   await Promise.all([fen.ready(), gil.ready()]);
 
-  assert.equal(await gil.tool("mycelium_send", { to: "fen", message: "no knock needed" }), "Sent to fen.");
+  assert.equal(await gil.tool("mycelium_send", { to: "fen", message: "no knock needed" }), "Sent to fen. fen can now reach you.");
 });
 
 test("mycelium_allow * opens the gate, delivers everyone waiting, and stays open", async () => {
@@ -687,7 +669,7 @@ test("mycelium_allow * opens the gate, delivers everyone waiting, and stays open
   const revived = agent("ivy");
   const lux = agent("lux");
   await Promise.all([revived.ready(), lux.ready()]);
-  assert.equal(await lux.tool("mycelium_send", { to: "ivy", message: "a stranger" }), "Sent to ivy.");
+  assert.equal(await lux.tool("mycelium_send", { to: "ivy", message: "a stranger" }), "Sent to ivy. ivy can now reach you.");
 });
 
 test("two clones in two directories get two different ids, neither of them cape-town", async () => {
@@ -806,4 +788,188 @@ test("mail that lands in a renamed agent's old mailbox still reaches it", async 
 
   await waitFor("the old inbox to be swept", () => taken("dou3"));
   assert.equal(plain(await dou3.tool("mycelium_inbox")), "[kit3]: sent to your old name");
+});
+
+test("CLI help prints usage without opening a mailbox", () => {
+  const mailbox = join(DIR, "cli-help");
+  for (const flag of ["--help", "-h"]) {
+    const result = spawnSync(process.execPath, [MYCELIUM, flag], {
+      env: { ...process.env, MYCELIUM_DIR: mailbox },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, /Usage:.*--watch/s);
+    assert.equal(result.stderr, "");
+    assert.equal(existsSync(mailbox), false);
+  }
+});
+
+test("invalid CLI arguments fail before creating a mailbox", () => {
+  const mailbox = join(DIR, "cli-invalid");
+  for (const args of [["--wach"], ["--watch"], ["--watch", "--help"], ["--relay", "--wach"]]) {
+    const result = spawnSync(process.execPath, [MYCELIUM, ...args], {
+      env: { ...process.env, MYCELIUM_DIR: mailbox, MYCELIUM_PORT: "0" },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+    assert.equal(result.status, 1, args.join(" "));
+    assert.match(result.stderr, /Usage:/);
+    assert.equal(existsSync(mailbox), false);
+  }
+});
+
+test("a peer you wrote to can answer without a second yes", async () => {
+  const abe = agent("abe");               // trusts nobody
+  const bix = agent("bix");               // trusts nobody
+  await Promise.all([abe.ready(), bix.ready()]);
+
+  // abe's person chose this contact, so the answer needs no new permission.
+  assert.equal(
+    await abe.tool("mycelium_send", { to: "bix", message: "what is the port?" }),
+    `Held at bix's trust gate. bix must allow "abe" before this is delivered. bix can now reach you.`,
+  );
+  await bix.tool("mycelium_allow", { agent: "abe" });
+  assert.equal(await bix.tool("mycelium_send", { to: "abe", message: "4747" }), "Sent to abe.");
+  assert.equal(plain(await abe.tool("mycelium_inbox")), "[bix]: 4747");
+
+  // It holds after a restart, and it is said once.
+  await abe.stop();
+  const revived = agent("abe");
+  await revived.ready();
+  assert.equal(await bix.tool("mycelium_send", { to: "abe", message: "still 4747" }), "Sent to abe.");
+  assert.equal(await revived.tool("mycelium_send", { to: "bix", message: "thanks" }), "Sent to bix.");
+});
+
+test("writing to a peer who is knocking lets the knock in", async () => {
+  const cal = agent("cal");               // trusts nobody
+  const deb = agent("deb");               // trusts nobody
+  await Promise.all([cal.ready(), deb.ready()]);
+
+  await deb.tool("mycelium_send", { to: "cal", message: "are you there?" });
+  assert.equal(
+    await cal.tool("mycelium_send", { to: "deb", message: "I am" }),
+    "Sent to deb. deb can now reach you, and the message they had waiting has been delivered.",
+  );
+  assert.equal(plain(await cal.tool("mycelium_inbox")), "[deb]: are you there?");
+});
+
+test("a send that fails lets nobody in", async () => {
+  const eda = agent("eda");
+  const flo = agent("flo", { MYCELIUM_RELAY: "http://127.0.0.1:1" });
+  await Promise.all([eda.ready(), flo.ready()]);
+
+  await eda.tool("mycelium_send", { to: "no-such-peer", message: "hi" });
+  assert.equal(existsSync(join(DIR, "eda", "allow")), false);
+
+  // Over a relay a send cannot tell that the peer exists, so a person decides.
+  await flo.tool("mycelium_send", { to: "eda", message: "hi" });
+  assert.equal(existsSync(join(DIR, "flo", "allow")), false);
+});
+
+test("a message to yourself is refused, under your old name too", async () => {
+  const gus = agent("gus");
+  await gus.ready();
+  assert.equal(await gus.tool("mycelium_send", { to: "gus", message: "hm" }), `"gus" is you. Nothing was sent. mycelium_agents lists the peers you can reach.`);
+
+  await gus.tool("mycelium_rename", { id: "gus2" });
+  assert.equal(await gus.tool("mycelium_send", { to: "gus", message: "hm" }), `"gus" is you, now as "gus2". Nothing was sent. mycelium_agents lists the peers you can reach.`);
+  assert.equal(await gus.tool("mycelium_inbox"), "No new messages.");
+});
+
+test("a message let in from the gate keeps the time it arrived", async () => {
+  const hana = agent("hana");             // trusts nobody
+  await hana.ready();
+  const arrived = "2026-09-08T10:00:00.000Z";
+  writeFileSync(
+    join(DIR, "hana", "journal.jsonl"),
+    JSON.stringify({ seq: 1, ts: arrived, from: "ian", message: "the build is red", status: "pending" }) + "\n",
+  );
+
+  // Read with the time it was allowed, an old message looks like news.
+  await hana.tool("mycelium_allow", { agent: "ian" });
+  assert.equal(await hana.tool("mycelium_inbox"), "[ian 2026-09-08T10:00:00Z #2]: the build is red");
+});
+
+test("mycelium_agents lists who is running or matters to you, and counts the rest", async () => {
+  const own = join(DIR, "crowd");         // a mailbox root of its own, at the size one day reaches
+  const env = { MYCELIUM_DIR: own };
+  for (let i = 0; i < 600; i++) mkdirSync(join(own, `helper-${i}`, "inbox"), { recursive: true });
+  const jan = agent("jan", env), kay = agent("kay", env), leo = agent("leo", env), mia = agent("mia", env);
+  await Promise.all([jan, kay, leo, mia].map((a) => a.ready()));
+  await jan.tool("mycelium_send", { to: "leo", message: "read this when you are back" });
+  await mia.tool("mycelium_send", { to: "jan", message: "let me in" });
+  await leo.stop();
+  await mia.stop();
+
+  const list = (await jan.tool("mycelium_agents")).split("\n");
+  assert.deepEqual(list.map((l) => l.split(",")[0]), [
+    "kay (running)",
+    "leo (not running",
+    "mia (not running",
+    `600 others are not running. Call mycelium_agents with "all" set to true to list them.`,
+  ]);
+  assert.match(list[1], /holds your message at the gate$/);
+  assert.match(list[2], /: has 1 message waiting for you$/);
+  assert.equal((await jan.tool("mycelium_agents", { all: true })).split("\n").length, 603);
+});
+
+test("a borrowed id that was never used leaves nothing behind", async () => {
+  const first = agent("noa");
+  await first.ready();
+  const probe = agent("noa");             // a tool that only wants to read the tool list
+  await probe.ready();
+  assert.equal(existsSync(join(DIR, `noa-${process.pid}`)), true);
+  probe.hangUp();
+  await probe.exited();
+  assert.equal(existsSync(join(DIR, `noa-${process.pid}`)), false);
+});
+
+test("a send to a borrowed id whose session ended says it will not come back", async () => {
+  const first = agent("ora");
+  await first.ready();
+  const second = agent("ora", { MYCELIUM_ALLOW: "pip" });
+  const own = `ora-${process.pid}`;
+  await second.ready();
+  const pip = agent("pip");
+  await pip.ready();
+  await pip.tool("mycelium_send", { to: own, message: "hello" }); // used, so its mailbox stays
+  await second.stop();
+  const past = new Date(Date.now() - 60_000); // a minute on, well past a reconnect
+  utimesSync(join(DIR, own, "server.json"), past, past);
+
+  assert.equal(
+    await pip.tool("mycelium_send", { to: own, message: "two questions" }),
+    `${own} has ended, and that id does not come back. The message was not sent. Find the agent's current id with mycelium_agents; "ora" is running.`,
+  );
+  assert.equal(journal(own).length, 1);
+  assert.equal(taken(own), true);
+});
+
+test("--watch refuses an id no server holds, and leaves no mailbox behind", async () => {
+  const eyes = watcher("nobody-here");
+  assert.equal(await eyes.exited(), 1);
+  assert.match(eyes.lines[0], /^\[mycelium\] no running server holds nobody-here, so nothing would ever ring\./);
+  assert.equal(existsSync(join(DIR, "nobody-here")), false);
+});
+
+test("--watch says so and ends when the server it watches is gone for good", async () => {
+  const quin = agent("quin");
+  await quin.ready();
+  const eyes = watcher("quin");
+  await eyes.ready();
+  await quin.stop();
+
+  // A host that reconnects takes the id back in seconds, and the watch goes on.
+  await sleep(2000);
+  const back = agent("quin", { MYCELIUM_ALLOW: "*" });
+  await back.ready();
+  const ros = agent("ros");
+  await ros.ready();
+  await ros.tool("mycelium_send", { to: "quin", message: "welcome back" });
+  await waitFor("the ring after the reconnect", () => eyes.lines.length === 1);
+
+  await back.stop();
+  assert.equal(await eyes.exited(), 1);
+  assert.match(eyes.lines[1], /^\[mycelium\] no running server holds quin any more\./);
 });

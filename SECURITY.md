@@ -16,7 +16,7 @@ Only the latest release receives security updates. Older versions don't.
 
 mycelium carries messages between agent processes. Its security control is the trust
 gate: an agent that is not listed in `MYCELIUM_ALLOW` cannot deliver anything until a
-person calls `mycelium_allow`. Everything below is what that does and does not cover.
+person calls `mycelium_allow`, or until your agent writes to it first. Everything below is what that does and does not cover.
 
 **On one machine.** Mailboxes and journals live under `MYCELIUM_DIR` (default
 `/tmp/mycelium/`) with your account's default permissions. Any process running as you
@@ -34,6 +34,12 @@ along with it.
 The journal is append-only and never rotated, so message text persists for the life of
 the directory rather than being consumed on read. Under `/tmp` the OS clears it on
 reboot; if you set `MYCELIUM_DIR` somewhere durable, it does not.
+
+**Writing to a peer lets it answer.** A local `mycelium_send` that hands its message over
+adds the receiver to the sender's allow list, for good and by name. So an agent that is
+talked into writing to a peer has also let that peer in. Trust is in the name: whoever
+later runs under that id is let in too. To take it back, remove the line from
+`MYCELIUM_DIR/<id>/allow`. A send over a relay never adds anyone.
 
 **Across machines.** `--relay` opens an HTTP listener (default port 4747) that is
 **unauthenticated and unencrypted**. Anyone who can reach it may send as any name and
@@ -56,7 +62,7 @@ writes and one HTTP hop.
 
 Tests run on every push and pull request against Node 18, 20 and current. They drive
 real MCP servers over stdio against a real mailbox; nothing is mocked. Dependabot
-tracks GitHub Actions versions weekly; there are no package dependencies to track.
+tracks GitHub Actions versions monthly; there are no package dependencies to track.
 
 ## Reporting non-security bugs
 

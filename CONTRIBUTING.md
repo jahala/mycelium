@@ -33,7 +33,8 @@ un-deliverable, it needs to say so in its return value.
 - A second protocol where the journal already carries the information.
 - Renaming the operational nouns. Message, inbox, relay, gate, allow, deny stay plain
   even though the product is called mycelium.
-- Anything that makes the trust gate implicit, automatic, or skippable by default.
+- Anything that makes the trust gate implicit, automatic, or skippable by default. The
+  one exception is settled: writing to a peer lets that peer answer.
 
 ## Voice
 

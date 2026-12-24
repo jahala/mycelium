@@ -45,7 +45,7 @@ relay resilience — matches the code as written.
 4. **Repo metadata.** Suggested description: *peer messaging between AI agents, with a
    human at the gate — one file, zero dependencies.* Topics: `mcp`, `ai-agents`,
    `agent-to-agent`, `claude-code`, `nodejs`, `zero-dependencies`. Homepage:
-   `https://jahala.github.io/pollen/`.
+   `https://plotplot.ai/mycelium/`.
 5. **Tag `v0.1.0`** once the rename lands.
 6. **Delete the two merged remote branches** `fix/gate-survives-restart` and
    `fix/relay-failure-kills-server`.
